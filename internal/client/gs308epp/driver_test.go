@@ -80,13 +80,26 @@ func TestPasswordKDF(t *testing.T) {
 }
 
 type fakeSwitch struct {
-	password string
-	rand     string
-	sid      string
-	hash     string
-	actions  []string
-	dashHTML string
-	vlanHTML string
+	password      string
+	rand          string
+	sid           string
+	hash          string
+	fixtureHash   string
+	rotateSession func(loginNum int) (sid, hash string)
+	expireOnPost  int // 1-based POST index on which to simulate session expiry (0 = never)
+	loginCount    int
+	postCount     int
+	hashErrors    int
+	actions       []string
+	dashHTML      string
+	vlanHTML      string
+}
+
+func (f *fakeSwitch) renderHTML(tmpl string) string {
+	if f.fixtureHash == "" || f.hash == f.fixtureHash {
+		return tmpl
+	}
+	return strings.ReplaceAll(tmpl, f.fixtureHash, f.hash)
 }
 
 func (f *fakeSwitch) handler() http.Handler {
@@ -101,7 +114,11 @@ func (f *fakeSwitch) handler() http.Handler {
 			_, _ = w.Write([]byte(`<div class='pwdErrStyle'>Invalid Password</div>`))
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "SID", Value: f.sid, Path: "/"})
+		f.loginCount++
+		if f.rotateSession != nil {
+			f.sid, f.hash = f.rotateSession(f.loginCount)
+		}
+		w.Header().Add("Set-Cookie", "SID="+f.sid+"; Path=/")
 		_, _ = w.Write([]byte(`<html><body>ok</body></html>`))
 	})
 	mux.HandleFunc("/dashboard.cgi", func(w http.ResponseWriter, r *http.Request) {
@@ -109,22 +126,24 @@ func (f *fakeSwitch) handler() http.Handler {
 			_, _ = w.Write([]byte(`<script>top.location.href = "/login.cgi";</script>`))
 			return
 		}
-		_, _ = w.Write([]byte(f.dashHTML))
+		_, _ = w.Write([]byte(f.renderHTML(f.dashHTML)))
 	})
 	mux.HandleFunc("/vlan.cgi", func(w http.ResponseWriter, r *http.Request) {
 		if !f.isAuthed(r) {
 			_, _ = w.Write([]byte(`<script>top.location.href = "/login.cgi";</script>`))
 			return
 		}
-		_, _ = w.Write([]byte(f.vlanHTML))
+		_, _ = w.Write([]byte(f.renderHTML(f.vlanHTML)))
 	})
 	mux.HandleFunc("/8021qAdvanced.cgi", func(w http.ResponseWriter, r *http.Request) {
-		if !f.isAuthed(r) {
+		f.postCount++
+		if !f.isAuthed(r) || (f.expireOnPost > 0 && f.postCount == f.expireOnPost) {
 			_, _ = w.Write([]byte(`<script>top.location.href = "/login.cgi";</script>`))
 			return
 		}
 		_ = r.ParseForm()
 		if r.Form.Get("hash") != f.hash {
+			f.hashErrors++
 			_, _ = w.Write([]byte("CHECK HASH FAILED"))
 			return
 		}
@@ -132,12 +151,14 @@ func (f *fakeSwitch) handler() http.Handler {
 		_, _ = w.Write([]byte("SUCCESS"))
 	})
 	mux.HandleFunc("/portPVID.cgi", func(w http.ResponseWriter, r *http.Request) {
-		if !f.isAuthed(r) {
+		f.postCount++
+		if !f.isAuthed(r) || (f.expireOnPost > 0 && f.postCount == f.expireOnPost) {
 			_, _ = w.Write([]byte(`<script>top.location.href = "/login.cgi";</script>`))
 			return
 		}
 		_ = r.ParseForm()
 		if r.Form.Get("hash") != f.hash {
+			f.hashErrors++
 			_, _ = w.Write([]byte("CHECK HASH FAILED"))
 			return
 		}
@@ -148,8 +169,7 @@ func (f *fakeSwitch) handler() http.Handler {
 }
 
 func (f *fakeSwitch) isAuthed(r *http.Request) bool {
-	c, err := r.Cookie("SID")
-	return err == nil && c.Value == f.sid
+	return r.Header.Get("Cookie") == "SID="+f.sid
 }
 
 func TestDriverLoginReadAndApply(t *testing.T) {
@@ -224,6 +244,163 @@ func TestDriverLoginReadAndApply(t *testing.T) {
 	}
 	if strings.Contains(joined, "33333333") {
 		t.Errorf("should not send empty hiddenMem 33333333, got:\n%s", joined)
+	}
+}
+
+func TestSessionRetryWithRotatingHash(t *testing.T) {
+	dashHTML := mustReadFixture(t, "dashboard.html")
+	vlanHTML := mustReadFixture(t, "vlan.html")
+	fixtureHash, err := parseSessionHash(vlanHTML)
+	if err != nil {
+		t.Fatalf("parseSessionHash() error = %v", err)
+	}
+
+	fake := &fakeSwitch{
+		password:    "secret",
+		rand:        "123456789",
+		fixtureHash: fixtureHash,
+		dashHTML:    dashHTML,
+		vlanHTML:    vlanHTML,
+		// Expire the session on the first mutating POST so both the retry and
+		// every subsequent VLAN/PVID/Delete op must use the rotated hash.
+		expireOnPost: 1,
+		rotateSession: func(loginNum int) (string, string) {
+			if loginNum == 1 {
+				return `SID[1]\` + "`" + `a`, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			}
+			return `SID[2]\` + "`" + `b`, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		},
+	}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+
+	drv, err := New(srv.URL, "secret", 5, 0)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	ctx := context.Background()
+	current, err := drv.ReadVLANState(ctx)
+	if err != nil {
+		t.Fatalf("ReadVLANState() error = %v", err)
+	}
+
+	desired := current.Clone()
+	delete(desired.VLANs, 40)
+	desired.VLANs[30] = model.Vlan{
+		ID: 30,
+		Ports: map[int]model.PortMembership{
+			1: model.PortMembershipTagged,
+			5: model.PortMembershipUntagged,
+		},
+	}
+	desired.PVIDs[5] = 30
+	desired.VLANs[1].Ports[5] = model.PortMembershipIgnored
+
+	if err := drv.ApplyVLANState(ctx, desired); err != nil {
+		t.Fatalf("ApplyVLANState() error = %v", err)
+	}
+
+	if fake.loginCount != 2 {
+		t.Errorf("loginCount = %d, want 2 (initial + single re-login)", fake.loginCount)
+	}
+	if fake.hashErrors != 0 {
+		t.Errorf("hashErrors = %d, want 0 (retry and subsequent ops must use refreshed hash)", fake.hashErrors)
+	}
+	if drv.hash != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Errorf("drv.hash = %q, want rotated hash", drv.hash)
+	}
+
+	joined := strings.Join(fake.actions, "\n")
+	if !strings.Contains(joined, "8021q:Add:30:13332333") {
+		t.Errorf("expected Add for VLAN 30, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "pvid:5:30") {
+		t.Errorf("expected PVID 5->30, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "8021q:Delete:40:") {
+		t.Errorf("expected Delete for VLAN 40, got:\n%s", joined)
+	}
+}
+
+func TestApplyVLANStateRejectsEmptyVLAN(t *testing.T) {
+	dashHTML := mustReadFixture(t, "dashboard.html")
+	vlanHTML := mustReadFixture(t, "vlan.html")
+	hash, err := parseSessionHash(vlanHTML)
+	if err != nil {
+		t.Fatalf("parseSessionHash() error = %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(desired *model.VLANState)
+	}{
+		{
+			name: "newly added empty vlan alongside valid change",
+			mutate: func(desired *model.VLANState) {
+				desired.VLANs[30] = model.Vlan{
+					ID: 30,
+					Ports: map[int]model.PortMembership{
+						1: model.PortMembershipTagged,
+					},
+				}
+				desired.VLANs[99] = model.Vlan{
+					ID:    99,
+					Ports: map[int]model.PortMembership{},
+				}
+			},
+		},
+		{
+			name: "existing vlan emptied of all ports alongside valid change",
+			mutate: func(desired *model.VLANState) {
+				desired.VLANs[30] = model.Vlan{
+					ID: 30,
+					Ports: map[int]model.PortMembership{
+						1: model.PortMembershipTagged,
+					},
+				}
+				desired.VLANs[40] = model.Vlan{
+					ID:    40,
+					Ports: map[int]model.PortMembership{},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeSwitch{
+				password: "secret",
+				rand:     "123456789",
+				sid:      "TESTSID",
+				hash:     hash,
+				dashHTML: dashHTML,
+				vlanHTML: vlanHTML,
+			}
+			srv := httptest.NewServer(fake.handler())
+			defer srv.Close()
+
+			drv, err := New(srv.URL, "secret", 5, 0)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+
+			ctx := context.Background()
+			current, err := drv.ReadVLANState(ctx)
+			if err != nil {
+				t.Fatalf("ReadVLANState() error = %v", err)
+			}
+
+			desired := current.Clone()
+			tc.mutate(&desired)
+
+			if err := drv.ApplyVLANState(ctx, desired); err == nil {
+				t.Fatal("ApplyVLANState() error = nil, want error for empty VLAN")
+			}
+			if len(fake.actions) != 0 {
+				t.Errorf("expected zero writes on rejected empty VLAN, got %v", fake.actions)
+			}
+		})
 	}
 }
 

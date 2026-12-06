@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"sync"
@@ -72,11 +71,6 @@ func New(host, password string, timeoutSeconds int64, requestSpacing time.Durati
 		return nil, fmt.Errorf("parse host: %w", err)
 	}
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, fmt.Errorf("create cookie jar: %w", err)
-	}
-
 	timeout := defaultTimeout
 	if timeoutSeconds > 0 {
 		timeout = time.Duration(timeoutSeconds) * time.Second
@@ -85,7 +79,6 @@ func New(host, password string, timeoutSeconds int64, requestSpacing time.Durati
 	return &Driver{
 		baseURL: baseURL,
 		httpClient: &http.Client{
-			Jar:     jar,
 			Timeout: timeout,
 		},
 		password:       password,
@@ -99,6 +92,9 @@ func (d *Driver) Login(ctx context.Context) error {
 	if err := d.guardAuthFailureLimit(); err != nil {
 		return err
 	}
+
+	d.sid = ""
+	d.hash = ""
 
 	loginPage, err := d.get(ctx, endpointLoginCGI)
 	if err != nil {
@@ -123,13 +119,16 @@ func (d *Driver) Login(ctx context.Context) error {
 		return errSwitchLocked
 	}
 
-	if !d.hasSessionCookie() || strings.Contains(body, "Invalid Password") || isLoginRedirect(body) {
+	if d.sid == "" || strings.Contains(body, "Invalid Password") || isLoginRedirect(body) {
 		d.recordAuthFailure()
 		return errAuthenticationFailed
 	}
 
 	d.resetAuthFailures()
-	d.hash = ""
+
+	if _, err := d.refreshHash(ctx); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -164,17 +163,17 @@ func (d *Driver) ReadSwitchFacts(ctx context.Context) (model.SwitchFacts, error)
 
 // ReadVLANState fetches the current Advanced 802.1Q VLAN and PVID state.
 func (d *Driver) ReadVLANState(ctx context.Context) (model.VLANState, error) {
-	data, _, err := d.readVLANPage(ctx)
+	data, err := d.readVLANPage(ctx)
 	if err != nil {
 		return model.VLANState{}, err
 	}
 	return data.state, nil
 }
 
-func (d *Driver) readVLANPage(ctx context.Context) (vlanPageData, string, error) {
+func (d *Driver) readVLANPage(ctx context.Context) (vlanPageData, error) {
 	body, err := d.getAuthenticated(ctx, endpointVLANCGI)
 	if err != nil {
-		return vlanPageData{}, "", fmt.Errorf("read vlan page: %w", err)
+		return vlanPageData{}, fmt.Errorf("read vlan page: %w", err)
 	}
 
 	if hash, err := parseSessionHash(body); err == nil {
@@ -183,10 +182,10 @@ func (d *Driver) readVLANPage(ctx context.Context) (vlanPageData, string, error)
 
 	data, err := parseVLANPage(body)
 	if err != nil {
-		return vlanPageData{}, "", err
+		return vlanPageData{}, err
 	}
 
-	return data, body, nil
+	return data, nil
 }
 
 // ReadConfig is unsupported on GS308EPP (FMv2 binary config is GS108Ev3-specific).
@@ -208,22 +207,28 @@ func (d *Driver) ensureHash(ctx context.Context) (string, error) {
 	if d.hash != "" {
 		return d.hash, nil
 	}
+	return d.refreshHash(ctx)
+}
 
-	body, err := d.getAuthenticated(ctx, endpointVLANCGI)
+func (d *Driver) refreshHash(ctx context.Context) (string, error) {
+	body, err := d.get(ctx, endpointDashboardCGI)
 	if err != nil {
-		return "", fmt.Errorf("load vlan page for hash: %w", err)
+		return "", fmt.Errorf("load dashboard for hash: %w", err)
+	}
+	if isLoginRedirect(body) {
+		return "", errAuthenticationFailed
 	}
 
 	hash, err := parseSessionHash(body)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse session hash: %w", err)
 	}
 	d.hash = hash
 	return hash, nil
 }
 
 func (d *Driver) getAuthenticated(ctx context.Context, path string) (string, error) {
-	if !d.hasSessionCookie() {
+	if d.sid == "" {
 		if err := d.Login(ctx); err != nil {
 			return "", err
 		}
@@ -251,11 +256,17 @@ func (d *Driver) getAuthenticated(ctx context.Context, path string) (string, err
 }
 
 func (d *Driver) postFormAuthenticated(ctx context.Context, path string, form url.Values) (string, error) {
-	if !d.hasSessionCookie() {
+	if d.sid == "" {
 		if err := d.Login(ctx); err != nil {
 			return "", err
 		}
 	}
+
+	hash, err := d.ensureHash(ctx)
+	if err != nil {
+		return "", err
+	}
+	form.Set("hash", hash)
 
 	body, err := d.postForm(ctx, path, form, "/index.cgi")
 	if err != nil {
@@ -267,9 +278,7 @@ func (d *Driver) postFormAuthenticated(ctx context.Context, path string, form ur
 		if err := d.Login(ctx); err != nil {
 			return "", err
 		}
-		if d.hash != "" && form.Has("hash") {
-			form.Set("hash", d.hash)
-		}
+		form.Set("hash", d.hash)
 		body, err = d.postForm(ctx, path, form, "/index.cgi")
 		if err != nil {
 			return "", err
@@ -368,21 +377,6 @@ func (d *Driver) captureSID(resp *http.Response) {
 			}
 		}
 	}
-}
-
-func (d *Driver) hasSessionCookie() bool {
-	if d.sid != "" {
-		return true
-	}
-	if d.httpClient.Jar == nil {
-		return false
-	}
-	for _, cookie := range d.httpClient.Jar.Cookies(d.baseURL) {
-		if cookie.Name == "SID" && cookie.Value != "" {
-			return true
-		}
-	}
-	return false
 }
 
 func (d *Driver) waitForSpacing(ctx context.Context) error {

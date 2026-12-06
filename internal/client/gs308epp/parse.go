@@ -90,9 +90,8 @@ func infoCellValue(doc *goquery.Document, labels ...string) string {
 }
 
 type vlanPageData struct {
-	state   model.VLANState
-	names   map[int]string
-	vlanMod string
+	state model.VLANState
+	names map[int]string
 }
 
 func parseVLANPage(body string) (vlanPageData, error) {
@@ -189,8 +188,7 @@ func parseVLANPage(body string) (vlanPageData, error) {
 			VLANs:     vlans,
 			PVIDs:     pvids,
 		}.Normalize(),
-		names:   names,
-		vlanMod: vlanMod,
+		names: names,
 	}, nil
 }
 
@@ -210,13 +208,6 @@ func parseStarredPVID(pvidStr string) (int, error) {
 }
 
 func firstValue(doc *goquery.Document, selector, attr string) string {
-	selection := doc.Find(selector).First()
-	if selection.Length() == 0 {
-		return ""
-	}
-	value, ok := selection.Attr(attr)
-	if !ok {
-		return ""
-	}
+	value, _ := doc.Find(selector).First().Attr(attr)
 	return strings.TrimSpace(value)
 }

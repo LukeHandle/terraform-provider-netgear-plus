@@ -17,8 +17,11 @@ func (d *Driver) ApplyVLANState(ctx context.Context, desired model.VLANState) er
 	if err := desired.Validate(); err != nil {
 		return err
 	}
+	if err := validateNonEmptyVLANs(desired); err != nil {
+		return err
+	}
 
-	pageData, _, err := d.readVLANPage(ctx)
+	pageData, err := d.readVLANPage(ctx)
 	if err != nil {
 		return fmt.Errorf("read current vlan state: %w", err)
 	}
@@ -29,11 +32,6 @@ func (d *Driver) ApplyVLANState(ctx context.Context, desired model.VLANState) er
 	}
 	if len(plan) == 0 {
 		return nil
-	}
-
-	hash, err := d.ensureHash(ctx)
-	if err != nil {
-		return err
 	}
 
 	removed := make(map[int]bool)
@@ -47,7 +45,6 @@ func (d *Driver) ApplyVLANState(ctx context.Context, desired model.VLANState) er
 
 	applier := &vlanApplier{
 		driver:  d,
-		hash:    hash,
 		vlanNum: len(pageData.state.VLANs),
 		names:   pageData.names,
 		added:   make(map[int]bool),
@@ -57,9 +54,25 @@ func (d *Driver) ApplyVLANState(ctx context.Context, desired model.VLANState) er
 	return model.Run(ctx, plan, applier)
 }
 
+func validateNonEmptyVLANs(state model.VLANState) error {
+	for _, vid := range state.VLANIDs() {
+		vlan := state.VLANs[vid]
+		hasMember := false
+		for port := 1; port <= portCount; port++ {
+			if vlan.Ports[port] == model.PortMembershipTagged || vlan.Ports[port] == model.PortMembershipUntagged {
+				hasMember = true
+				break
+			}
+		}
+		if !hasMember {
+			return fmt.Errorf("gs308epp does not support empty vlan %d: at least one port must be tagged or untagged", vid)
+		}
+	}
+	return nil
+}
+
 type vlanApplier struct {
 	driver  *Driver
-	hash    string
 	vlanNum int
 	names   map[int]string
 	added   map[int]bool
@@ -106,7 +119,6 @@ func (a *vlanApplier) SetMembership(ctx context.Context, vid int, ports map[int]
 	}
 
 	form := url.Values{}
-	form.Set("hash", a.hash)
 	form.Set("ACTION", action)
 	form.Set("VLAN_ID", strconv.Itoa(vid))
 	form.Set("vlanNum", strconv.Itoa(a.vlanNum))
@@ -130,7 +142,6 @@ func (a *vlanApplier) SetMembership(ctx context.Context, vid int, ports map[int]
 func (a *vlanApplier) SetPVIDs(ctx context.Context, vid int, ports []int) error {
 	for _, port := range ports {
 		form := url.Values{}
-		form.Set("hash", a.hash)
 		form.Set("PORT", strconv.Itoa(port))
 		form.Set("PVID", strconv.Itoa(vid))
 
@@ -149,7 +160,6 @@ func (a *vlanApplier) SetPVIDs(ctx context.Context, vid int, ports []int) error 
 func (a *vlanApplier) DeleteVLANs(ctx context.Context, vids []int) error {
 	for _, vid := range vids {
 		form := url.Values{}
-		form.Set("hash", a.hash)
 		form.Set("ACTION", "Delete")
 		form.Set("VLAN_ID", strconv.Itoa(vid))
 
