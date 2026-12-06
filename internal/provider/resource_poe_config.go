@@ -14,13 +14,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/float64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/lucavb/terraform-provider-netgear-plus/internal/client/gs308epp"
+	"github.com/lucavb/terraform-provider-netgear-plus/internal/model"
 )
 
 type poeConfigResource struct {
@@ -111,8 +110,7 @@ func (r *poeConfigResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 						"power_limit": rschema.Float64Attribute{
 							Optional:    true,
 							Computed:    true,
-							Default:     float64default.StaticFloat64(30.0),
-							Description: "User power limit in Watts (3.0-30.0; 3.0-15.4 when power_mode is `802.3af`).",
+							Description: "User power limit in Watts (3.0-30.0; 3.0-15.4 when power_mode is `802.3af`). Only configurable when `power_limit_type` is `user`.",
 							Validators: []validator.Float64{
 								float64validator.Between(3.0, 30.0),
 							},
@@ -170,9 +168,7 @@ func (r *poeConfigResource) Read(ctx context.Context, req resource.ReadRequest, 
 	}
 
 	if err := withSwitchTransport(ctx, r.data, func(transport switchTransport) error {
-		poeTransport, ok := transport.(interface {
-			ReadPoEConfigs(context.Context) (map[int]gs308epp.PoEPortConfig, error)
-		})
+		poeTransport, ok := transport.(poeConfigTransport)
 		if !ok {
 			return fmt.Errorf("transport does not support PoE configuration")
 		}
@@ -230,10 +226,7 @@ func (r *poeConfigResource) apply(ctx context.Context, plan poeConfigResourceMod
 	}
 
 	if err := withSwitchTransport(ctx, r.data, func(transport switchTransport) error {
-		poeTransport, ok := transport.(interface {
-			ReadPoEConfigs(context.Context) (map[int]gs308epp.PoEPortConfig, error)
-			ApplyPoEConfigs(context.Context, map[int]gs308epp.PoEPortConfig) error
-		})
+		poeTransport, ok := transport.(poeConfigTransport)
 		if !ok {
 			return fmt.Errorf("transport does not support PoE configuration")
 		}
@@ -252,11 +245,11 @@ func (r *poeConfigResource) apply(ctx context.Context, plan poeConfigResourceMod
 	}
 }
 
-func expandPoEConfigs(plan poeConfigResourceModel) (map[int]gs308epp.PoEPortConfig, error) {
+func expandPoEConfigs(plan poeConfigResourceModel) (map[int]model.PoEPortConfig, error) {
 	if len(plan.Ports) != portConfigPortCount {
 		return nil, fmt.Errorf("expected %d port entries, got %d", portConfigPortCount, len(plan.Ports))
 	}
-	out := make(map[int]gs308epp.PoEPortConfig, portConfigPortCount)
+	out := make(map[int]model.PoEPortConfig, portConfigPortCount)
 	for _, p := range plan.Ports {
 		port := int(p.Port.ValueInt64())
 		if port < 1 || port > portConfigPortCount {
@@ -267,11 +260,24 @@ func expandPoEConfigs(plan poeConfigResourceModel) (map[int]gs308epp.PoEPortConf
 		}
 		mode := p.PowerMode.ValueString()
 		limitType := p.PowerLimitType.ValueString()
-		limit := p.PowerLimit.ValueFloat64()
+		limitSet := !p.PowerLimit.IsNull() && !p.PowerLimit.IsUnknown()
+		var limit float64
+		if limitSet {
+			if limitType != "user" {
+				return nil, fmt.Errorf("port %d: power_limit can only be set when power_limit_type is \"user\" (got %q)", port, limitType)
+			}
+			limit = p.PowerLimit.ValueFloat64()
+		} else if limitType == "user" {
+			if mode == "802.3af" {
+				limit = 15.4
+			} else {
+				limit = 30.0
+			}
+		}
 		if limitType == "user" && mode == "802.3af" && (limit < 3.0 || limit > 15.4) {
 			return nil, fmt.Errorf("port %d: power_limit %.1f out of 802.3af range (3.0-15.4)", port, limit)
 		}
-		out[port] = gs308epp.PoEPortConfig{
+		out[port] = model.PoEPortConfig{
 			Port:           port,
 			Enabled:        p.Enabled.ValueBool(),
 			Priority:       p.Priority.ValueString(),
@@ -284,7 +290,7 @@ func expandPoEConfigs(plan poeConfigResourceModel) (map[int]gs308epp.PoEPortConf
 	return out, nil
 }
 
-func flattenPoEConfigs(in map[int]gs308epp.PoEPortConfig, id types.String) poeConfigResourceModel {
+func flattenPoEConfigs(in map[int]model.PoEPortConfig, id types.String) poeConfigResourceModel {
 	ports := make([]poeConfigPortModel, 0, portConfigPortCount)
 	for port := 1; port <= portConfigPortCount; port++ {
 		cfg := in[port]

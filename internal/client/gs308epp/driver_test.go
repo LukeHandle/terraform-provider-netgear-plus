@@ -512,7 +512,7 @@ func TestPortAndPoEParseAndApply(t *testing.T) {
 	}
 
 	// Modify only port 3 (flow control + 100m -> 128m).
-	ports[3] = PortConfig{
+	ports[3] = model.PortConfig{
 		Port:        3,
 		Enabled:     true,
 		FlowControl: true,
@@ -532,7 +532,7 @@ func TestPortAndPoEParseAndApply(t *testing.T) {
 	}
 
 	// Modify only port 5 (disable PoE, high priority, 15.4W limit).
-	poe[5] = PoEPortConfig{
+	poe[5] = model.PoEPortConfig{
 		Port:           5,
 		Enabled:        false,
 		Priority:       "high",

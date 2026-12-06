@@ -8,19 +8,9 @@ import (
 	"strings"
 
 	"github.com/PuerkitoBio/goquery"
-)
 
-// PortConfig holds per-port switching settings parsed from /dashboard.cgi
-// and written to /port_status.cgi.
-type PortConfig struct {
-	Port        int
-	Name        string
-	Enabled     bool
-	SpeedCode   int
-	FlowControl bool
-	IngressRate string
-	EgressRate  string
-}
+	"github.com/lucavb/terraform-provider-netgear-plus/internal/model"
+)
 
 var rateLimitNames = []string{
 	"none", "512k", "1m", "2m", "4m", "8m",
@@ -28,7 +18,7 @@ var rateLimitNames = []string{
 }
 
 // ReadPortConfigs reads all 8 ports' configuration from /dashboard.cgi.
-func (d *Driver) ReadPortConfigs(ctx context.Context) (map[int]PortConfig, error) {
+func (d *Driver) ReadPortConfigs(ctx context.Context) (map[int]model.PortConfig, error) {
 	body, err := d.getAuthenticated(ctx, endpointDashboardCGI)
 	if err != nil {
 		return nil, fmt.Errorf("read dashboard for port config: %w", err)
@@ -40,13 +30,22 @@ func (d *Driver) ReadPortConfigs(ctx context.Context) (map[int]PortConfig, error
 }
 
 // ApplyPortConfigs updates only the ports whose settings differ from live state.
-func (d *Driver) ApplyPortConfigs(ctx context.Context, desired map[int]PortConfig) error {
-	current, err := d.ReadPortConfigs(ctx)
-	if err != nil {
-		return err
+func (d *Driver) ApplyPortConfigs(ctx context.Context, desired map[int]model.PortConfig) error {
+	// Validate all desired ports upfront so an invalid rate never causes a partial apply.
+	for port := 1; port <= portCount; port++ {
+		want, ok := desired[port]
+		if !ok {
+			continue
+		}
+		if _, err := rateLimitToCode(want.IngressRate); err != nil {
+			return fmt.Errorf("port %d ingress_rate: %w", port, err)
+		}
+		if _, err := rateLimitToCode(want.EgressRate); err != nil {
+			return fmt.Errorf("port %d egress_rate: %w", port, err)
+		}
 	}
 
-	hash, err := d.ensureHash(ctx)
+	current, err := d.ReadPortConfigs(ctx)
 	if err != nil {
 		return err
 	}
@@ -78,17 +77,10 @@ func (d *Driver) ApplyPortConfigs(ctx context.Context, desired map[int]PortConfi
 			flowCode = 1 // ON
 		}
 
-		inCode, err := rateLimitToCode(want.IngressRate)
-		if err != nil {
-			return fmt.Errorf("port %d ingress_rate: %w", port, err)
-		}
-		egCode, err := rateLimitToCode(want.EgressRate)
-		if err != nil {
-			return fmt.Errorf("port %d egress_rate: %w", port, err)
-		}
+		inCode, _ := rateLimitToCode(want.IngressRate)
+		egCode, _ := rateLimitToCode(want.EgressRate)
 
 		form := url.Values{}
-		form.Set("hash", hash)
 		form.Set(fmt.Sprintf("port%d", port), "checked")
 		form.Set("SPEED", strconv.Itoa(speedCode))
 		form.Set("FLOW_CONTROL", strconv.Itoa(flowCode))
@@ -109,13 +101,13 @@ func (d *Driver) ApplyPortConfigs(ctx context.Context, desired map[int]PortConfi
 	return nil
 }
 
-func parsePortConfigs(body string) (map[int]PortConfig, error) {
+func parsePortConfigs(body string) (map[int]model.PortConfig, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("parse dashboard port html: %w", err)
 	}
 
-	configs := make(map[int]PortConfig, portCount)
+	configs := make(map[int]model.PortConfig, portCount)
 	var parseErr error
 
 	doc.Find("ul.list_css > li.list_item").EachWithBreak(func(_ int, li *goquery.Selection) bool {
@@ -158,7 +150,7 @@ func parsePortConfigs(body string) (map[int]PortConfig, error) {
 			return false
 		}
 
-		configs[port] = PortConfig{
+		configs[port] = model.PortConfig{
 			Port:        port,
 			Name:        li.Find("input.portName").First().AttrOr("value", ""),
 			Enabled:     speedCode != 2,

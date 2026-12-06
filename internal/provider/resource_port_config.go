@@ -20,7 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/lucavb/terraform-provider-netgear-plus/internal/client/gs108tv2"
-	"github.com/lucavb/terraform-provider-netgear-plus/internal/client/gs308epp"
+	"github.com/lucavb/terraform-provider-netgear-plus/internal/model"
 	"github.com/lucavb/terraform-provider-netgear-plus/internal/nsdp"
 )
 
@@ -1203,14 +1203,9 @@ func describeTextPortSettingsDrift(desired, actual map[int]gs108tv2.PortSettings
 	return strings.Join(deltas, "; ")
 }
 
-type gs308eppPortTransport interface {
-	ReadPortConfigs(context.Context) (map[int]gs308epp.PortConfig, error)
-	ApplyPortConfigs(context.Context, map[int]gs308epp.PortConfig) error
-}
-
 func (r *portConfigResource) readGS308EPP(ctx context.Context, current portConfigResourceModel, target *tfsdk.State, diags *diag.Diagnostics) {
 	if err := withSwitchTransport(ctx, r.data, func(transport switchTransport) error {
-		portTransport, ok := transport.(gs308eppPortTransport)
+		portTransport, ok := transport.(portConfigTransport)
 		if !ok {
 			return fmt.Errorf("gs308epp transport does not support port configuration")
 		}
@@ -1224,7 +1219,7 @@ func (r *portConfigResource) readGS308EPP(ctx context.Context, current portConfi
 			id = types.StringValue(transport.ResourceID())
 		}
 
-		configs, err := gs308eppPortConfigsToModel(actual)
+		configs, err := httpPortConfigsToModel(actual)
 		if err != nil {
 			return operationError("Convert port configuration failed", err)
 		}
@@ -1249,7 +1244,7 @@ func (r *portConfigResource) applyGS308EPP(ctx context.Context, plan portConfigR
 		return
 	}
 
-	httpDesired := make(map[int]gs308epp.PortConfig, portConfigPortCount)
+	httpDesired := make(map[int]model.PortConfig, portConfigPortCount)
 	for port, cfg := range desired {
 		if cfg.QoSPriority != nsdp.QoSPriority(4) {
 			diags.AddError(
@@ -1268,7 +1263,7 @@ func (r *portConfigResource) applyGS308EPP(ctx context.Context, plan portConfigR
 			diags.AddError("Invalid egress_rate", err.Error())
 			return
 		}
-		httpDesired[port] = gs308epp.PortConfig{
+		httpDesired[port] = model.PortConfig{
 			Port:        port,
 			Enabled:     cfg.Enabled,
 			FlowControl: cfg.FlowControl,
@@ -1278,7 +1273,7 @@ func (r *portConfigResource) applyGS308EPP(ctx context.Context, plan portConfigR
 	}
 
 	if err := withSwitchTransport(ctx, r.data, func(transport switchTransport) error {
-		portTransport, ok := transport.(gs308eppPortTransport)
+		portTransport, ok := transport.(portConfigTransport)
 		if !ok {
 			return fmt.Errorf("gs308epp transport does not support port configuration")
 		}
@@ -1289,7 +1284,7 @@ func (r *portConfigResource) applyGS308EPP(ctx context.Context, plan portConfigR
 		if err != nil {
 			return operationError("Read back port configuration failed", err)
 		}
-		configs, err := gs308eppPortConfigsToModel(verified)
+		configs, err := httpPortConfigsToModel(verified)
 		if err != nil {
 			return operationError("Convert verified port configuration failed", err)
 		}
@@ -1306,7 +1301,7 @@ func (r *portConfigResource) applyGS308EPP(ctx context.Context, plan portConfigR
 	}
 }
 
-func gs308eppPortConfigsToModel(in map[int]gs308epp.PortConfig) (map[int]portConfig, error) {
+func httpPortConfigsToModel(in map[int]model.PortConfig) (map[int]portConfig, error) {
 	out := make(map[int]portConfig, len(in))
 	for port, cfg := range in {
 		inLimit, err := bandwidthLimitFromString(cfg.IngressRate, port, "ingress_rate")

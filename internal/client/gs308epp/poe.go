@@ -9,18 +9,9 @@ import (
 	"strings"
 
 	"github.com/PuerkitoBio/goquery"
-)
 
-// PoEPortConfig holds per-port PoE settings parsed from and written to /PoEPortConfig.cgi.
-type PoEPortConfig struct {
-	Port           int
-	Enabled        bool
-	Priority       string // low, high, critical
-	PowerMode      string // 802.3af, legacy, pre-802.3at, 802.3at
-	PowerLimitType string // none, class, user
-	PowerLimit     float64
-	DetectionType  string // legacy, ieee802, 4pt_8023af_legacy
-}
+	"github.com/lucavb/terraform-provider-netgear-plus/internal/model"
+)
 
 var (
 	poePriorities = map[int]string{0: "low", 2: "high", 3: "critical"}
@@ -30,7 +21,7 @@ var (
 )
 
 // ReadPoEConfigs reads all 8 ports' PoE configuration from /PoEPortConfig.cgi.
-func (d *Driver) ReadPoEConfigs(ctx context.Context) (map[int]PoEPortConfig, error) {
+func (d *Driver) ReadPoEConfigs(ctx context.Context) (map[int]model.PoEPortConfig, error) {
 	body, err := d.getAuthenticated(ctx, endpointPoEPortConfigCGI)
 	if err != nil {
 		return nil, fmt.Errorf("read PoEPortConfig: %w", err)
@@ -42,13 +33,28 @@ func (d *Driver) ReadPoEConfigs(ctx context.Context) (map[int]PoEPortConfig, err
 }
 
 // ApplyPoEConfigs updates only the ports whose PoE settings differ from live state.
-func (d *Driver) ApplyPoEConfigs(ctx context.Context, desired map[int]PoEPortConfig) error {
-	current, err := d.ReadPoEConfigs(ctx)
-	if err != nil {
-		return err
+func (d *Driver) ApplyPoEConfigs(ctx context.Context, desired map[int]model.PoEPortConfig) error {
+	// Validate all desired ports upfront so an invalid field never causes a partial apply.
+	for port := 1; port <= portCount; port++ {
+		want, ok := desired[port]
+		if !ok {
+			continue
+		}
+		if _, err := lookupCode(poePriorities, want.Priority, "priority"); err != nil {
+			return fmt.Errorf("port %d: %w", port, err)
+		}
+		if _, err := lookupCode(poePowerModes, want.PowerMode, "power_mode"); err != nil {
+			return fmt.Errorf("port %d: %w", port, err)
+		}
+		if _, err := lookupCode(poeLimitTypes, want.PowerLimitType, "power_limit_type"); err != nil {
+			return fmt.Errorf("port %d: %w", port, err)
+		}
+		if _, err := lookupCode(poeDetectType, want.DetectionType, "detection_type"); err != nil {
+			return fmt.Errorf("port %d: %w", port, err)
+		}
 	}
 
-	hash, err := d.ensureHash(ctx)
+	current, err := d.ReadPoEConfigs(ctx)
 	if err != nil {
 		return err
 	}
@@ -67,25 +73,12 @@ func (d *Driver) ApplyPoEConfigs(ctx context.Context, desired map[int]PoEPortCon
 		if want.Enabled {
 			adminMode = 1
 		}
-		prioCode, err := lookupCode(poePriorities, want.Priority, "priority")
-		if err != nil {
-			return fmt.Errorf("port %d: %w", port, err)
-		}
-		modeCode, err := lookupCode(poePowerModes, want.PowerMode, "power_mode")
-		if err != nil {
-			return fmt.Errorf("port %d: %w", port, err)
-		}
-		limitTypeCode, err := lookupCode(poeLimitTypes, want.PowerLimitType, "power_limit_type")
-		if err != nil {
-			return fmt.Errorf("port %d: %w", port, err)
-		}
-		detectCode, err := lookupCode(poeDetectType, want.DetectionType, "detection_type")
-		if err != nil {
-			return fmt.Errorf("port %d: %w", port, err)
-		}
+		prioCode, _ := lookupCode(poePriorities, want.Priority, "priority")
+		modeCode, _ := lookupCode(poePowerModes, want.PowerMode, "power_mode")
+		limitTypeCode, _ := lookupCode(poeLimitTypes, want.PowerLimitType, "power_limit_type")
+		detectCode, _ := lookupCode(poeDetectType, want.DetectionType, "detection_type")
 
 		form := url.Values{}
-		form.Set("hash", hash)
 		form.Set("ACTION", "Apply")
 		form.Set("portID", strconv.Itoa(port-1))
 		form.Set("ADMIN_MODE", strconv.Itoa(adminMode))
@@ -109,7 +102,7 @@ func (d *Driver) ApplyPoEConfigs(ctx context.Context, desired map[int]PoEPortCon
 	return nil
 }
 
-func poeConfigEqual(a, b PoEPortConfig) bool {
+func poeConfigEqual(a, b model.PoEPortConfig) bool {
 	if a.Enabled != b.Enabled ||
 		a.Priority != b.Priority ||
 		a.PowerMode != b.PowerMode ||
@@ -123,13 +116,13 @@ func poeConfigEqual(a, b PoEPortConfig) bool {
 	return true
 }
 
-func parsePoEConfigs(body string) (map[int]PoEPortConfig, error) {
+func parsePoEConfigs(body string) (map[int]model.PoEPortConfig, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("parse PoEPortConfig html: %w", err)
 	}
 
-	configs := make(map[int]PoEPortConfig, portCount)
+	configs := make(map[int]model.PoEPortConfig, portCount)
 	var parseErr error
 
 	doc.Find("li.poePortSettingListItem").EachWithBreak(func(_ int, li *goquery.Selection) bool {
@@ -192,7 +185,7 @@ func parsePoEConfigs(body string) (map[int]PoEPortConfig, error) {
 			return false
 		}
 
-		configs[port] = PoEPortConfig{
+		configs[port] = model.PoEPortConfig{
 			Port:           port,
 			Enabled:        adminCode == 1,
 			Priority:       prio,

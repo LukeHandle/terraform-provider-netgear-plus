@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/lucavb/terraform-provider-netgear-plus/internal/client"
-	"github.com/lucavb/terraform-provider-netgear-plus/internal/client/gs308epp"
 	"github.com/lucavb/terraform-provider-netgear-plus/internal/model"
 )
 
@@ -114,39 +113,42 @@ func (t httpSwitchTransport) ApplyVLANState(ctx context.Context, desired model.V
 	return t.driver.ApplyVLANState(ctx, desired)
 }
 
-type httpPortPoEDriver interface {
-	ReadPortConfigs(ctx context.Context) (map[int]gs308epp.PortConfig, error)
-	ApplyPortConfigs(ctx context.Context, desired map[int]gs308epp.PortConfig) error
-	ReadPoEConfigs(ctx context.Context) (map[int]gs308epp.PoEPortConfig, error)
-	ApplyPoEConfigs(ctx context.Context, desired map[int]gs308epp.PoEPortConfig) error
+type portConfigTransport interface {
+	ReadPortConfigs(ctx context.Context) (map[int]model.PortConfig, error)
+	ApplyPortConfigs(ctx context.Context, desired map[int]model.PortConfig) error
 }
 
-func (t httpSwitchTransport) ReadPortConfigs(ctx context.Context) (map[int]gs308epp.PortConfig, error) {
-	d, ok := t.driver.(httpPortPoEDriver)
+type poeConfigTransport interface {
+	ReadPoEConfigs(ctx context.Context) (map[int]model.PoEPortConfig, error)
+	ApplyPoEConfigs(ctx context.Context, desired map[int]model.PoEPortConfig) error
+}
+
+func (t httpSwitchTransport) ReadPortConfigs(ctx context.Context) (map[int]model.PortConfig, error) {
+	d, ok := t.driver.(portConfigTransport)
 	if !ok {
 		return nil, fmt.Errorf("driver does not support HTTP port configuration")
 	}
 	return d.ReadPortConfigs(ctx)
 }
 
-func (t httpSwitchTransport) ApplyPortConfigs(ctx context.Context, desired map[int]gs308epp.PortConfig) error {
-	d, ok := t.driver.(httpPortPoEDriver)
+func (t httpSwitchTransport) ApplyPortConfigs(ctx context.Context, desired map[int]model.PortConfig) error {
+	d, ok := t.driver.(portConfigTransport)
 	if !ok {
 		return fmt.Errorf("driver does not support HTTP port configuration")
 	}
 	return d.ApplyPortConfigs(ctx, desired)
 }
 
-func (t httpSwitchTransport) ReadPoEConfigs(ctx context.Context) (map[int]gs308epp.PoEPortConfig, error) {
-	d, ok := t.driver.(httpPortPoEDriver)
+func (t httpSwitchTransport) ReadPoEConfigs(ctx context.Context) (map[int]model.PoEPortConfig, error) {
+	d, ok := t.driver.(poeConfigTransport)
 	if !ok {
 		return nil, fmt.Errorf("driver does not support HTTP PoE configuration")
 	}
 	return d.ReadPoEConfigs(ctx)
 }
 
-func (t httpSwitchTransport) ApplyPoEConfigs(ctx context.Context, desired map[int]gs308epp.PoEPortConfig) error {
-	d, ok := t.driver.(httpPortPoEDriver)
+func (t httpSwitchTransport) ApplyPoEConfigs(ctx context.Context, desired map[int]model.PoEPortConfig) error {
+	d, ok := t.driver.(poeConfigTransport)
 	if !ok {
 		return fmt.Errorf("driver does not support HTTP PoE configuration")
 	}
